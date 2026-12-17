@@ -1,28 +1,29 @@
 /**
- * @name 雀乐（indie.cn）音源
- * @description 源自雀乐独立音乐社区 https://www.indie.cn/ ，支持专辑歌单浏览、专辑内歌曲、播放地址、封面与歌词；站内歌曲搜索需登录态，未登录时搜索结果为空。
- * @version 1.0.0
+ * @name 雀乐（indie.cn）洛雪音源
+ * @description 对接雀乐独立音乐社区 https://www.indie.cn/ 。洛雪官方音源仅支持取链（musicUrl/lyric/pic），本源挂在标准源位做同名曲目兜底取链；站内搜索需登录态，未登录不可用。
+ * @version 2.0.0
  * @author 阿正
  * @homepage https://www.indie.cn/
  */
 (function () {
   'use strict'
 
-  var EVENT_NAMES = (globalThis.lx && globalThis.lx.EVENT_NAMES) || {}
-  var request = globalThis.lx && globalThis.lx.request
-  var on = globalThis.lx && globalThis.lx.on
-  var send = globalThis.lx && globalThis.lx.send
-  var env = globalThis.lx && globalThis.lx.env
-  if (!request || !on || !send) throw new Error('播放器未提供 LX 音源接口')
+  var LX = globalThis.lx
+  if (!LX || !LX.EVENT_NAMES || typeof LX.on !== 'function' || typeof LX.send !== 'function' || typeof LX.request !== 'function') {
+    throw new Error('播放器未提供 LX 音源接口')
+  }
+  var EVENT_NAMES = LX.EVENT_NAMES
+  var request = LX.request
+  var on = LX.on
+  var send = LX.send
 
   var API = 'https://www.indie.cn/queyueapi'
-  var UA = 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) lx-music/1.0.0'
-  var TIMEOUT = 15000
+  var UA = 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) lx-music/2.0.0'
+  var TIMEOUT = 12000
+  var POOL_TTL = 30 * 60 * 1000
+  var POOL_SIZE = 15
 
-  // 洛雪音源标识（单源，key 用 indie，展示名在 inited 里配置）
-  var SOURCE_KEY = 'indie'
-
-  /* ============================ 工具 ============================ */
+  /* ------------------------------ 网络 ------------------------------ */
 
   function httpFetch (url, options) {
     options = options || { method: 'GET' }
@@ -58,16 +59,104 @@
         return encodeURIComponent(k) + '=' + encodeURIComponent(query[k])
       }).join('&')
     }
-    var url = API + path + (qs ? '?' + qs : '')
-    return httpFetch(url).then(function (resp) {
+    return httpFetch(API + path + (qs ? '?' + qs : '')).then(function (resp) {
       var data = parseJson(resp.body)
-      if (data && (data.code === 401 || data.code === 403)) throw new Error('需要登录态（' + (data.message || '授权过期') + '）')
       if (data && Number(data.code) !== 200) throw new Error(data.message || ('接口错误 code=' + data.code))
       return data.data
     })
   }
 
-  // "03:06" -> 186（秒）；解析失败返回 0
+  /* ---------------------------- 曲目池缓存 ---------------------------- */
+
+  var pool = []
+  var poolTime = 0
+  var poolPromise = null
+
+  function toSong (raw) {
+    return {
+      id: String(raw.id == null ? '' : raw.id),
+      name: trim(raw.title),
+      singer: trim(raw.artist),
+      album: trim(raw.album),
+      albumId: trim(raw.journalNo),
+      pic: trim(raw.pic),
+      lrc: trim(raw.lrc),
+      src: trim(raw.src),
+      interval: toDuration(raw.duration)
+    }
+  }
+
+  function loadPool () {
+    if (poolPromise) return poolPromise
+    poolPromise = apiGet('/music/journal/list', { pageNum: 1, pageSize: POOL_SIZE })
+      .then(function (data) {
+        var rows = (data && Array.isArray(data.rows)) ? data.rows : (Array.isArray(data) ? data : [])
+        var nos = rows.map(function (r) { return trim(r.journalNo) }).filter(Boolean)
+        // 逐期取曲，单期失败不影响整体
+        return Promise.all(nos.map(function (no) {
+          return apiGet('/music/song/getByJournalNo/' + no)
+            .then(function (list) { return (Array.isArray(list) ? list : []).map(toSong) })
+            .catch(function () { return [] })
+        }))
+      })
+      .then(function (lists) {
+        var songs = []
+        lists.forEach(function (l) { songs = songs.concat(l) })
+        // 随机曲补充
+        return apiGet('/music/song/random/20')
+          .then(function (list) {
+            songs = songs.concat((Array.isArray(list) ? list : []).map(toSong))
+            return songs
+          })
+          .catch(function () { return songs })
+      })
+      .then(function (songs) {
+        pool = songs
+        poolTime = Date.now()
+        poolPromise = null
+        return pool
+      })
+      .catch(function (e) {
+        poolPromise = null
+        throw e
+      })
+    return poolPromise
+  }
+
+  function ensurePool () {
+    if (pool.length && Date.now() - poolTime < POOL_TTL) return Promise.resolve(pool)
+    return loadPool()
+  }
+
+  function norm (v) {
+    return String(v || '').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')
+  }
+
+  function matchSong (name, singer) {
+    var nName = norm(name)
+    var nSinger = norm(singer)
+    if (!nName) return null
+    var exact = null, partial = null
+    for (var i = 0; i < pool.length; i++) {
+      var s = pool[i]
+      var sn = norm(s.name)
+      if (!sn) continue
+      if (sn === nName) {
+        if (!nSinger || norm(s.singer) === nSinger) return s
+        exact = exact || s
+      } else if (sn.indexOf(nName) >= 0 || nName.indexOf(sn) >= 0) {
+        if (!nSinger || norm(s.singer).indexOf(nSinger) >= 0 || nSinger.indexOf(norm(s.singer)) >= 0) {
+          partial = partial || s
+        }
+      }
+    }
+    return exact || partial
+  }
+
+  /* ------------------------------ 工具 ------------------------------ */
+
+  function trim (v) { return v == null ? '' : String(v).trim() }
+
   function toDuration (value) {
     if (!value) return 0
     var s = String(value)
@@ -81,221 +170,92 @@
     return n > 10000 ? Math.round(n / 1000) : (n || 0)
   }
 
-  function trim (v) { return v == null ? '' : String(v).trim() }
+  var HTTP_URL = /^https?:\/\/[^\s]+$/i
 
-  /* ====================== 歌曲/歌单模型 ====================== */
+  /* ---------------------------- 取链处理 ---------------------------- */
 
-  // 站内歌曲 -> 洛雪歌曲结构
-  // 站内字段：id, title, artist, album, src, pic, lrc, journalNo, songNo, duration
-  function toSong (raw) {
-    return {
-      id: trim(raw.id),
-      songmid: trim(raw.id),
-      name: trim(raw.title),
-      singer: trim(raw.artist),
-      album: trim(raw.album),
-      albumId: trim(raw.journalNo),
-      pic: trim(raw.pic),
-      lrc: trim(raw.lrc),
-      src: trim(raw.src),
-      interval: toDuration(raw.duration),
-      source: SOURCE_KEY
+  function resolveSong (musicInfo) {
+    // 条目本身已带 indie 直链/封面/歌词，直接用
+    var direct = {
+      src: trim(musicInfo.src),
+      pic: trim(musicInfo.pic),
+      lrc: trim(musicInfo.lrc),
+      name: trim(musicInfo.name),
+      singer: trim(musicInfo.singer),
+      albumId: trim(musicInfo.albumId)
     }
-  }
-
-  // 站内专辑（期刊）-> 洛雪歌单结构
-  // 站内字段：id, journalNo, title, image, tags, summary, date, editor
-  function toSongSheet (raw) {
-    return {
-      id: trim(raw.journalNo) || trim(raw.id),
-      name: trim(raw.title),
-      coverImg: trim(raw.image),
-      desc: trim(raw.summary),
-      playCount: '',
-      songCount: '',
-      source: SOURCE_KEY,
-      tags: (raw.tags || []).join('、'),
-      date: trim(raw.date),
-      editor: trim(raw.editor)
-    }
-  }
-
-  /* ====================== 数据获取方法 ====================== */
-
-  // 搜索歌曲：站内 fuzzy/song 需登录，未登录返回空列表并给出提示
-  function searchSongs (keyword, page, limit) {
-    page = page || 1
-    limit = limit || 30
-    return apiGet('/music/search/fuzzy/song', { keyword: keyword, pageNum: page, pageSize: limit })
-      .then(function (list) {
-        return (Array.isArray(list) ? list : []).map(toSong)
-      })
-      .catch(function () {
-        // 站内歌曲搜索要求登录，音源侧不提供账号；这里返回空，由播放器展示无结果
-        return []
-      })
-  }
-
-  // 搜索专辑（期刊）：站内 fuzzy/journal 需登录，未登录返回空
-  function searchSongSheets (keyword, page, limit) {
-    page = page || 1
-    limit = limit || 30
-    return apiGet('/music/search/fuzzy/journal', { keyword: keyword, pageNum: page, pageSize: limit })
-      .then(function (data) {
-        var rows = (data && Array.isArray(data.rows)) ? data.rows : (Array.isArray(data) ? data : [])
-        return rows.map(toSongSheet)
-      })
-      .catch(function () { return [] })
-  }
-
-  // 首页/排行榜：专辑期刊列表（全部、按标签）
-  function getJournalList (page, limit, categoryId) {
-    return apiGet('/music/journal/list', {
-      categoryId: categoryId || '',
-      journalNoRange: '',
-      pageNum: page || 1,
-      pageSize: limit || 30
-    }).then(function (data) {
-      var rows = (data && Array.isArray(data.rows)) ? data.rows : (Array.isArray(data) ? data : [])
-      return rows.map(toSongSheet)
+    if (direct.src && HTTP_URL.test(direct.src)) return Promise.resolve(direct)
+    return ensurePool().then(function () {
+      var hit = matchSong(direct.name, direct.singer)
+      if (hit) return hit
+      throw new Error('雀乐曲库未匹配到该曲目')
     })
   }
-
-  // 推荐合集
-  function getRecommendSheets () {
-    return apiGet('/music/journal/recommend').then(function (list) {
-      return (Array.isArray(list) ? list : []).map(toSongSheet)
-    })
-  }
-
-  // 歌单内歌曲：按专辑编号（journalNo）取全部曲目
-  function getSheetSongs (sheetId) {
-    var no = trim(sheetId)
-    if (!no) return Promise.reject(new Error('歌单编号为空'))
-    return apiGet('/music/song/getByJournalNo/' + no).then(function (list) {
-      return (Array.isArray(list) ? list : []).map(toSong)
-    })
-  }
-
-  // 随机一批歌曲（用于“随机推荐”类列表兜底）
-  function getRandomSongs (count) {
-    return apiGet('/music/song/random/' + (count || 20)).then(function (list) {
-      return (Array.isArray(list) ? list : []).map(toSong)
-    })
-  }
-
-  /* ====================== 播放/封面/歌词 ====================== */
 
   function handleMusicUrl (musicInfo) {
-    var url = trim(musicInfo && musicInfo.src)
-    if (url && /^https?:\/\/[^\s]+$/i.test(url)) return Promise.resolve(url)
-    // 兜底：按专辑编号重新拉取，匹配同曲
-    var sheetId = trim(musicInfo && musicInfo.albumId)
-    if (!sheetId) return Promise.reject(new Error('缺少歌曲播放地址'))
-    return getSheetSongs(sheetId).then(function (songs) {
-      var hit = songs.find(function (s) { return s.id === musicInfo.id || s.name === musicInfo.name })
-      if (hit && hit.src) return hit.src
-      throw new Error('该歌曲暂无可播音频')
+    return resolveSong(musicInfo).then(function (song) {
+      if (song.src && HTTP_URL.test(song.src)) return song.src
+      throw new Error('该曲目暂无可播音频')
     })
   }
 
   function handlePic (musicInfo) {
-    var pic = trim(musicInfo && musicInfo.pic)
-    if (pic) return Promise.resolve(pic)
-    return Promise.reject(new Error('暂无封面'))
+    return resolveSong(musicInfo).then(function (song) {
+      if (song.pic && HTTP_URL.test(song.pic)) return song.pic
+      throw new Error('暂无封面')
+    })
   }
 
   function handleLyric (musicInfo) {
-    var lrcUrl = trim(musicInfo && musicInfo.lrc)
-    var empty = { lyric: '', tlyric: '', rlyric: '', lxlyric: '' }
-    if (!lrcUrl) return Promise.resolve(empty)
-    return httpFetch(lrcUrl).then(function (resp) {
-      var text = resp.body
-      if (typeof text !== 'string') {
-        // 部分宿主返回 buffer，按 UTF-8 解码
-        try {
-          var utils = globalThis.lx && globalThis.lx.utils
-          if (utils && utils.buffer) text = utils.buffer.bufToString(resp.body, 'utf-8')
-          else text = String(resp.body)
-        } catch (_) { text = String(resp.body || '') }
-      }
-      return { lyric: trim(text), tlyric: '', rlyric: '', lxlyric: '' }
+    var empty = { lyric: '', tlyric: null, rlyric: null, lxlyric: null }
+    return resolveSong(musicInfo).then(function (song) {
+      if (!song.lrc || !HTTP_URL.test(song.lrc)) return empty
+      return httpFetch(song.lrc).then(function (resp) {
+        var text = resp.body
+        if (typeof text !== 'string') {
+          try { text = LX.utils.buffer.bufToString(resp.body, 'utf-8') } catch (_) { text = String(resp.body || '') }
+        }
+        return { lyric: trim(text), tlyric: null, rlyric: null, lxlyric: null }
+      })
     }).catch(function () { return empty })
   }
 
-  /* ====================== 事件注册 ====================== */
+  /* ---------------------------- 事件注册 ---------------------------- */
 
   on(EVENT_NAMES.request, function (data) {
     var action = data.action
-    var info = data.info || {}
-    var musicInfo = info.musicInfo || {}
-
+    var musicInfo = (data.info && data.info.musicInfo) || {}
     switch (action) {
-      // 歌曲搜索
-      case 'musicSearch':
-      case 'search':
-        return searchSongs(info.keyword || info.name || '', info.page || 1, info.limit || 30)
-          .then(function (list) { return { list: list, total: list.length } })
-
-      // 歌单（专辑）搜索
-      case 'sheetSearch':
-      case 'playlistSearch':
-        return searchSongSheets(info.keyword || info.name || '', info.page || 1, info.limit || 30)
-          .then(function (list) { return { list: list, total: list.length } })
-
-      // 首页专辑/歌单列表（排行榜位）
-      case 'homeList':
-      case 'sheetList':
-      case 'songSheetList':
-        return getJournalList(info.page || 1, info.limit || 30, info.categoryId || '')
-          .then(function (list) { return { list: list, total: list.length } })
-
-      // 推荐歌单
-      case 'recommendSheet':
-      case 'sheetRecommend':
-        return getRecommendSheets().then(function (list) { return { list: list, total: list.length } })
-
-      // 歌单详情（歌单内歌曲）
-      case 'sheetDetail':
-      case 'songSheetDetail':
-      case 'playlistDetail':
-        return getSheetSongs(info.id || info.sheetId || info.songSheetId)
-          .then(function (list) { return { list: list, source: SOURCE_KEY } })
-
-      // 随机歌曲
-      case 'randomSongs':
-        return getRandomSongs(info.count || 20).then(function (list) { return { list: list } })
-
-      // 播放地址
       case 'musicUrl':
         return handleMusicUrl(musicInfo)
-
-      // 封面
       case 'pic':
         return handlePic(musicInfo)
-
-      // 歌词
       case 'lyric':
         return handleLyric(musicInfo)
-
       default:
         return Promise.reject(new Error('不支持的操作: ' + action))
     }
   })
 
-  /* ====================== 初始化 ====================== */
-
+  /* ---------------------------- 初始化 ---------------------------- */
+  // 洛雪官方仅识别 kw/kg/tx/wy/mg/local 六个标准源位：
+  //  - wy 位：仅 musicUrl，作为网易云曲目的雀乐兜底取链
+  //  - local 位：musicUrl/lyric/pic
   send(EVENT_NAMES.inited, {
     status: true,
     openDevTools: false,
     sources: {
-      indie: {
+      wy: {
+        name: '雀乐兜底(网易云位)',
+        type: 'music',
+        actions: ['musicUrl'],
+        qualitys: ['128k']
+      },
+      local: {
         name: '雀乐',
         type: 'music',
-        actions: ['musicUrl', 'pic', 'lyric'],
-        qualitys: ['128k'],
-        // 扩展能力：专辑歌单浏览（宿主支持时生效）
-        sheetActions: ['sheetDetail', 'sheetList', 'sheetSearch', 'recommendSheet']
+        actions: ['musicUrl', 'lyric', 'pic'],
+        qualitys: []
       }
     }
   })
